@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.ico binary
+*.png binary
+# vendor 下的上游源码保持原样（含 CRLF），不让 Git 改换行
+vendor/** -text

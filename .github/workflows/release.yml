@@ -1,0 +1,113 @@
+name: Release
+
+# 推送形如 v0.6.0 的 tag 即自动构建并发布 GitHub Release；
+# 也可在 Actions 页面手动运行（只构建并上传产物，不发布）。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write # 创建 Release / 上传附件
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: 安装 Rust 稳定版
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: 缓存 Cargo 依赖
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: 读取 Cargo.toml 版本
+        id: ver
+        shell: pwsh
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $version = $m.Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Cargo.toml version: $version"
+
+      - name: 校验 tag 与 Cargo.toml 版本一致
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $expect = "v${{ steps.ver.outputs.version }}"
+          if ($tag -ne $expect -and -not $tag.StartsWith("$expect-")) {
+            Write-Error "tag $tag 与 Cargo.toml 版本 $expect 不一致，请先修改 Cargo.toml 的 version"
+            exit 1
+          }
+
+      - name: 单元测试
+        run: cargo test --release --locked
+
+      - name: 构建 release
+        run: cargo build --release --locked
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $name = "jsrec-v${{ steps.ver.outputs.version }}-windows-x64"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item target/release/jsrec.exe "dist/$name/"
+          Copy-Item README.md "dist/$name/"
+          Copy-Item vendor/windows-capture/LICENCE "dist/$name/LICENSE-windows-capture.txt"
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
+          Get-ChildItem dist
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: jsrec-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+      # 用 runner 自带的 gh 命令发布，不依赖任何第三方 JavaScript Action
+      - name: 发布 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Extension -in '.zip', '.sha256' } | ForEach-Object { $_.FullName })
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag 已存在，更新附件"
+            gh release upload $tag @files --clobber
+          } else {
+            $extra = @()
+            if ($tag -match '-') { $extra += '--prerelease' }
+            gh release create $tag @files --title "极限录屏 $tag" --generate-notes --verify-tag @extra
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
