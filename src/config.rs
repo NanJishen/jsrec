@@ -15,6 +15,8 @@ pub struct Config {
     pub tray: bool,
     /// 是否录制系统声音
     pub audio: bool,
+    /// 是否录制麦克风
+    pub mic: bool,
     /// 全局快捷键：修饰键位掩码（Alt=1 Ctrl=2 Shift=4 Win=8）与虚拟键码
     pub hk_mods: u32,
     pub hk_vk: u32,
@@ -33,6 +35,7 @@ impl Default for Config {
             hardware: true,
             tray: false,
             audio: true,
+            mic: false,
             hk_mods: 3,
             hk_vk: 0x52,
             save_dir: None,
@@ -73,6 +76,7 @@ impl Config {
                 "hardware" => c.hardware = v != "0",
                 "tray" => c.tray = v == "1",
                 "audio" => c.audio = v != "0",
+                "mic" => c.mic = v == "1",
                 "quality" => {
                     if let Ok(q) = v.parse::<u8>()
                         && q <= 2
@@ -97,7 +101,7 @@ impl Config {
 
     pub fn serialize(&self) -> String {
         let mut s = format!(
-            "fps={}\nhighlight={}\nclick_fx={}\nquality={}\nhardware={}\ntray={}\naudio={}\nhk_mods={}\nhk_vk={}\n",
+            "fps={}\nhighlight={}\nclick_fx={}\nquality={}\nhardware={}\ntray={}\naudio={}\nmic={}\nhk_mods={}\nhk_vk={}\n",
             self.fps,
             self.highlight as u8,
             self.click_fx as u8,
@@ -105,6 +109,7 @@ impl Config {
             self.hardware as u8,
             self.tray as u8,
             self.audio as u8,
+            self.mic as u8,
             self.hk_mods,
             self.hk_vk
         );
@@ -149,6 +154,7 @@ mod tests {
             hardware: false,
             tray: true,
             audio: false,
+            mic: true,
             hk_mods: 6,
             hk_vk: 0x77,
             save_dir: Some(PathBuf::from(r"D:\录屏 视频")),

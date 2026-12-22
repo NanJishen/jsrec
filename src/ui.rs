@@ -24,7 +24,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -33,6 +33,7 @@ use windows::core::{BOOL, HSTRING, PCSTR, PCWSTR, w};
 
 use crate::config::Config;
 use crate::geom::{self, Hit, MIN_SIZE, Rc};
+use crate::ico;
 use crate::recorder::{self, Control, RecCfg, Shared, Source};
 
 // ───────────────────────── 常量 ─────────────────────────
@@ -47,7 +48,7 @@ const HOTKEY_ID: i32 = 1;
 
 // 逻辑像素（96dpi），使用时乘以系统缩放
 const BAR_H: i32 = 36;
-const BAR_MIN_W: i32 = 280;
+const BAR_MIN_W: i32 = 300;
 const BAR_GAP: i32 = 10; // 标题栏与选框的间距
 const HIT_M: i32 = 8; // 选框边缘的可点击范围
 const CELL_W: i32 = 36; // 标题栏图标按钮宽度
@@ -100,6 +101,33 @@ const fn premul(r: u8, g: u8, b: u8, a: u8) -> u32 {
 /// alpha=1 的"几乎透明"像素：肉眼看不见，但能接收鼠标事件
 const HOLE: u32 = 0x0100_0000;
 
+/// 内嵌的图标数据：exe 里的图标资源加载失败（例如构建机没有 rc.exe）时用它兜底
+const ICON_BYTES: &[u8] = include_bytes!("../assets/jsrec.ico");
+
+/// MAKEINTRESOURCE：把整数资源 ID 当作"指针"传给 Win32。
+/// 注意：不要写成字面量 `1usize as *const u16`——clippy 的 manual_dangling_ptr 会把它自动"修复"成
+/// `ptr::dangling::<u16>()`，而那个指针的值是 2 而不是 1，会悄悄加载错资源（曾导致托盘图标空白）。
+fn int_resource(id: u16) -> PCWSTR {
+    PCWSTR(usize::from(id) as *const u16)
+}
+
+/// 加载 size×size 的程序图标：先从 exe 资源按尺寸加载，失败则从内嵌的 .ico 数据创建。
+unsafe fn load_icon(hinst: HINSTANCE, size: i32) -> HICON {
+    unsafe {
+        if let Ok(h) = LoadImageW(Some(hinst), int_resource(1), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+            && !h.is_invalid()
+        {
+            return HICON(h.0);
+        }
+        if let Some(img) = ico::pick(ICON_BYTES, size.max(16) as u32)
+            && let Ok(h) = CreateIconFromResourceEx(img, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR)
+        {
+            return h;
+        }
+        HICON::default()
+    }
+}
+
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static DLG: RefCell<Option<Dlg>> = const { RefCell::new(None) };
@@ -143,6 +171,7 @@ enum Hot {
     Select,
     Settings,
     Rec,
+    Mic,
     Audio,
     Close,
     Folder,
@@ -158,6 +187,7 @@ enum Action {
     Menu(MenuKind),
     Record,
     ToggleAudio,
+    ToggleMic,
     Close,
     OpenFolder,
 }
@@ -284,6 +314,7 @@ struct TitleLayout {
     set: Rc,
     mid: Rc,
     rec: Rc,
+    mic: Rc,
     audio: Rc,
     close: Rc,
     folder: Rc,
@@ -650,6 +681,29 @@ unsafe fn icon_speaker(hdc: HDC, c: Rc, col: COLORREF, s: i32, on: bool) {
     }
 }
 
+/// 麦克风开关：话筒（开：正常；关：灰色 + 斜线）
+unsafe fn icon_mic(hdc: HDC, c: Rc, col: COLORREF, s: i32, on: bool) {
+    let (cx, cy) = c.center();
+    let wd = (s / 4).max(2);
+    let cap_w = s * 3 / 8;
+    unsafe {
+        // 话筒头（胶囊）
+        gdi_round(hdc, Rc::new(cx - cap_w, cy - s, cx + cap_w, cy + s / 8), cap_w, col);
+        // 拾音支架（下半圆弧）+ 立柱 + 底座
+        let pen = CreatePen(PS_SOLID, wd, col);
+        let op = SelectObject(hdc, pen.into());
+        let (ay, r) = (cy - s / 8, s * 3 / 4);
+        let _ = Arc(hdc, cx - r, ay - r, cx + r, ay + r, cx - r, ay, cx + r, ay);
+        SelectObject(hdc, op);
+        let _ = DeleteObject(pen.into());
+        gdi_line(hdc, cx, ay + r, cx, cy + s, wd, col);
+        gdi_line(hdc, cx - s / 2, cy + s, cx + s / 2, cy + s, wd, col);
+        if !on {
+            gdi_line(hdc, cx - s, cy - s, cx + s, cy + s, wd, col);
+        }
+    }
+}
+
 unsafe fn icon_close(hdc: HDC, c: Rc, col: COLORREF, s: i32) {
     let (cx, cy) = c.center();
     let d = s * 4 / 5;
@@ -766,16 +820,17 @@ impl App {
         // 录制中，摄像机按钮变宽以显示计时
         let rec_w = if self.rec.is_some() { cw + p(52) } else { cw };
         let rec = Rc::new(close.l - gap - rec_w, pad, close.l - gap, t - pad);
-        let audio = Rc::new(rec.l - gap - cw, pad, rec.l - gap, t - pad); // 音频开关在录制按钮左侧
+        let audio = Rc::new(rec.l - gap - cw, pad, rec.l - gap, t - pad); // 系统声音开关在录制按钮左侧
+        let mic = Rc::new(audio.l - gap - cw, pad, audio.l - gap, t - pad); // 麦克风开关再往左
         // 录完一段后出现「打开文件夹」按钮（提示文字本身不拦截鼠标，所以工具条空白处始终可拖动）
         let folder = if self.last_file.is_some() {
-            Rc::new(audio.l - gap - cw, pad, audio.l - gap, t - pad)
+            Rc::new(mic.l - gap - cw, pad, mic.l - gap, t - pad)
         } else {
             Rc::new(0, 0, 0, 0)
         };
         let mid_r = if self.last_file.is_some() { folder.l } else { rec.l };
         let mid = Rc::new(set.r + p(8), 0, mid_r - p(8), t);
-        TitleLayout { sel, set, mid, rec, audio, close, folder }
+        TitleLayout { sel, set, mid, rec, mic, audio, close, folder }
     }
 
     fn hit_hot(&self, x: i32, y: i32) -> Hot {
@@ -783,6 +838,8 @@ impl App {
         let l = self.title_layout(w);
         if l.close.contains(x, y) {
             Hot::Close
+        } else if l.mic.contains(x, y) {
+            Hot::Mic
         } else if l.audio.contains(x, y) {
             Hot::Audio
         } else if l.rec.contains(x, y) {
@@ -804,7 +861,7 @@ impl App {
             Hot::Rec => !self.saving,
             Hot::Close => !self.busy(),
             Hot::Folder => self.last_file.is_some(),
-            Hot::Audio => !self.busy(),
+            Hot::Audio | Hot::Mic => !self.busy(),
             _ => true,
         }
     }
@@ -816,6 +873,13 @@ impl App {
                 Hot::Settings => "设定".to_string(),
                 Hot::Rec if self.rec.is_some() => "停止录制".to_string(),
                 Hot::Rec => format!("开始录制　{}", hotkey_text(self.cfg.hk_mods, self.cfg.hk_vk)),
+                Hot::Mic => {
+                    if self.cfg.mic {
+                        "录制麦克风：开".to_string()
+                    } else {
+                        "录制麦克风：关".to_string()
+                    }
+                }
                 Hot::Audio => {
                     if self.cfg.audio {
                         "录制系统声音：开".to_string()
@@ -870,6 +934,7 @@ impl App {
                 (l.sel, Hot::Select),
                 (l.set, Hot::Settings),
                 (l.folder, Hot::Folder),
+                (l.mic, Hot::Mic),
                 (l.audio, Hot::Audio),
                 (l.rec, Hot::Rec),
                 (l.close, Hot::Close),
@@ -888,6 +953,7 @@ impl App {
                     Hot::Select => icon_select(hdc, r, col, s),
                     Hot::Settings => icon_gear(hdc, r, col, bg, s),
                     Hot::Folder => icon_folder(hdc, r, col, s),
+                    Hot::Mic => icon_mic(hdc, r, if enabled && !self.cfg.mic { C_DIM } else { col }, s, self.cfg.mic),
                     Hot::Audio => {
                         icon_speaker(hdc, r, if enabled && !self.cfg.audio { C_DIM } else { col }, s, self.cfg.audio)
                     }
@@ -956,6 +1022,7 @@ impl App {
             Hot::Settings => Some(Action::Menu(MenuKind::Settings)),
             Hot::Rec => Some(Action::Record),
             Hot::Audio => Some(Action::ToggleAudio),
+            Hot::Mic => Some(Action::ToggleMic),
             Hot::Close => Some(Action::Close),
             Hot::Folder => Some(Action::OpenFolder),
             Hot::None => None,
@@ -1594,6 +1661,7 @@ impl App {
             click_fx: self.cfg.click_fx,
             quality: self.cfg.quality,
             audio: self.cfg.audio,
+            mic: self.cfg.mic,
             hardware: self.cfg.hardware,
             ui_scale: self.scale,
             path,
@@ -1661,12 +1729,21 @@ impl App {
 
     fn on_tick(&mut self) {
         let mut stop = false;
-        let mut warn_audio = false;
+        let mut warn_audio: Option<String> = None;
         if let Some(rec) = &mut self.rec {
             // 想录音却没有可用的音频输出设备：开始后不久提示一次
             if !rec.audio_checked && rec.started.elapsed().as_millis() > 800 {
                 rec.audio_checked = true;
-                warn_audio = self.cfg.audio && !rec.shared.audio_active.load(Ordering::Relaxed);
+                let mut failed: Vec<&str> = Vec::new();
+                if self.cfg.audio && !rec.shared.audio_active.load(Ordering::Relaxed) {
+                    failed.push("系统声音（未检测到可用的音频输出设备）");
+                }
+                if self.cfg.mic && !rec.shared.mic_active.load(Ordering::Relaxed) {
+                    failed.push("麦克风（请检查 Windows「隐私 → 麦克风」中是否允许桌面应用访问）");
+                }
+                if !failed.is_empty() {
+                    warn_audio = Some(format!("未能录制：{}", failed.join("；")));
+                }
             }
             if rec.control.as_ref().is_some_and(|c| c.is_finished())
                 || rec.shared.error.lock().map(|e| e.is_some()).unwrap_or(false)
@@ -1674,8 +1751,8 @@ impl App {
                 stop = true;
             }
         }
-        if warn_audio {
-            self.set_notice("未检测到可用的音频输出设备，本次只录画面", Notice::Err);
+        if let Some(msg) = warn_audio {
+            self.set_notice(msg, Notice::Err);
         }
         if stop {
             self.end_record();
@@ -2330,6 +2407,13 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     Some(Action::Record) => {
                         with(|a| a.toggle_record());
                     }
+                    Some(Action::ToggleMic) => {
+                        with(|a| {
+                            a.cfg.mic = !a.cfg.mic;
+                            a.cfg.save();
+                            a.repaint();
+                        });
+                    }
                     Some(Action::ToggleAudio) => {
                         with(|a| {
                             a.cfg.audio = !a.cfg.audio;
@@ -2593,7 +2677,9 @@ pub fn run() {
         let hinst = HINSTANCE(hmod.0);
         let scale = GetDpiForSystem() as f32 / 96.0;
 
-        let icon = LoadIconW(Some(hinst), PCWSTR(std::ptr::dangling::<u16>())).unwrap_or_default();
+        let dpi = GetDpiForSystem();
+        let icon_big = load_icon(hinst, GetSystemMetricsForDpi(SM_CXICON, dpi));
+        let icon = load_icon(hinst, GetSystemMetricsForDpi(SM_CXSMICON, dpi)); // 小图标：托盘 / 标题栏
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let classes: [(&str, WndProc, HBRUSH); 4] = [
@@ -2608,7 +2694,7 @@ pub fn run() {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(proc_),
                 hInstance: hinst,
-                hIcon: icon,
+                hIcon: icon_big,
                 hIconSm: icon,
                 hCursor: arrow,
                 hbrBackground: brush,

@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, eConsole, eRender,
+    MMDeviceEnumerator, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -134,6 +134,8 @@ pub struct RecCfg {
     pub quality: u8,
     /// 是否录制系统声音
     pub audio: bool,
+    /// 是否录制麦克风
+    pub mic: bool,
     /// true = GPU 硬件编码；false = CPU 软件编码
     pub hardware: bool,
     /// 系统 DPI 缩放（1.0 = 96dpi），用于特效尺寸
@@ -156,6 +158,8 @@ pub struct Shared {
     pub error: Mutex<Option<String>>,
     /// 本次录制是否真的在录音（想录但没有音频设备时为 false，UI 据此提示）
     pub audio_active: AtomicBool,
+    /// 同上，麦克风
+    pub mic_active: AtomicBool,
     pacer: Mutex<Option<JoinHandle<Result<(), String>>>>,
 }
 
@@ -167,6 +171,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
             audio_active: AtomicBool::new(false),
+            mic_active: AtomicBool::new(false),
             pacer: Mutex::new(None),
         })
     }
@@ -194,8 +199,11 @@ impl GraphicsCaptureApiHandler for Handler {
         let c = &shared.cfg;
         let bitrate = crate::config::bitrate(c.quality, c.out_w, c.out_h, c.fps);
         // 想录音但系统没有可用的音频输出设备时，安静地退化为只录画面
-        let use_audio = c.audio && probe_loopback();
-        shared.audio_active.store(use_audio, Ordering::Relaxed);
+        let sys_ok = c.audio && probe_stream(true);
+        let mic_ok = c.mic && probe_stream(false);
+        shared.audio_active.store(sys_ok, Ordering::Relaxed);
+        shared.mic_active.store(mic_ok, Ordering::Relaxed);
+        let use_audio = sys_ok || mic_ok;
         let encoder = VideoEncoder::new(
             VideoSettingsBuilder::new(c.out_w, c.out_h)
                 .sub_type(VideoSettingsSubType::H264)
@@ -368,7 +376,8 @@ fn run_pacer(shared: Arc<Shared>, enc: VideoEncoder) -> Result<(), String> {
     // 视频合成线程与音频线程共用编码器：各自短暂加锁送数据
     let enc = Arc::new(Mutex::new(enc));
     let video_t0: Arc<OnceLock<Instant>> = Arc::new(OnceLock::new());
-    let audio_thread = shared.audio_active.load(Ordering::Relaxed).then(|| {
+    let want_audio = shared.audio_active.load(Ordering::Relaxed) || shared.mic_active.load(Ordering::Relaxed);
+    let audio_thread = want_audio.then(|| {
         let (s, e, t0) = (shared.clone(), enc.clone(), video_t0.clone());
         std::thread::Builder::new().name("jsrec-audio".into()).spawn(move || run_audio(s, e, t0))
     });
@@ -496,20 +505,20 @@ fn run_pacer(shared: Arc<Shared>, enc: VideoEncoder) -> Result<(), String> {
     }
 }
 
-// ───────────────────────── 系统声音（WASAPI 环回） ─────────────────────────
+// ───────────────────────── 音频采集（WASAPI：系统声音环回 + 麦克风） ─────────────────────────
 
-struct Loopback {
+struct Stream {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     conv: crate::audio::Converter,
     bytes_per_frame: usize,
 }
 
-/// 打开默认播放设备的环回采集（采集"你听到的声音"）。
-unsafe fn open_loopback() -> windows::core::Result<Loopback> {
+/// 打开音频采集流。`loopback = true`：默认播放设备的环回（"你听到的声音"）；`false`：默认麦克风。
+unsafe fn open_stream(loopback: bool) -> windows::core::Result<Stream> {
     unsafe {
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let device = enumerator.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         let pwfx = client.GetMixFormat()?;
         // WAVEFORMATEX 是 packed 结构，按未对齐读取
@@ -523,94 +532,139 @@ unsafe fn open_loopback() -> windows::core::Result<Loopback> {
             0xFFFE => ((pwfx as *const u8).add(24) as *const u32).read_unaligned() == 3,
             _ => false,
         };
-        let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 10_000_000, 0, pwfx, None);
+        let flags = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+        let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, pwfx, None);
         CoTaskMemFree(Some(pwfx as *const c_void));
-        init?;
+        init?; // 麦克风被系统隐私设置禁止时，这里（或上面的 Activate）会返回"拒绝访问"
         let capture: IAudioCaptureClient = client.GetService()?;
         let bytes_per_frame = channels * if is_float { 4 } else { (bits as usize / 8).max(1) };
-        Ok(Loopback { client, capture, conv: crate::audio::Converter::new(rate, channels, is_float), bytes_per_frame })
+        Ok(Stream { client, capture, conv: crate::audio::Converter::new(rate, channels, is_float), bytes_per_frame })
     }
 }
 
-/// 是否有可用的播放设备可供环回（只探测，不开始采集）。
-fn probe_loopback() -> bool {
+/// 该音频来源当前是否可用（只探测，不开始采集）。
+fn probe_stream(loopback: bool) -> bool {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        open_loopback().is_ok()
+        open_stream(loopback).is_ok()
     }
 }
 
-/// 音频线程：把系统声音转成 48k 立体声 16 位送入编码器。
-/// 环回在没有声音播放时不产生数据，所以按墙钟补静音，保证音频时间线连续、与视频对齐。
+/// 一路音频来源：已转成 48k 立体声 16 位、等待混音的样本缓冲。
+struct AudioSource {
+    stream: Option<Stream>,
+    pending: Vec<i16>,
+}
+
+impl AudioSource {
+    fn open(loopback: bool) -> Self {
+        let mut stream = unsafe { open_stream(loopback).ok() };
+        if let Some(s) = &stream
+            && unsafe { s.client.Start() }.is_err()
+        {
+            stream = None; // 启动失败：退化为静音来源，保证编码流程不卡住
+        }
+        Self { stream, pending: Vec::new() }
+    }
+
+    /// 取走设备里已有的数据。`keep = false`（视频还没开始）时直接丢弃，保证与视频同时起步。
+    fn drain(&mut self, keep: bool) {
+        let Some(s) = &mut self.stream else { return };
+        let mut failed = false;
+        unsafe {
+            loop {
+                match s.capture.GetNextPacketSize() {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+                let mut data: *mut u8 = std::ptr::null_mut();
+                let (mut frames, mut flags) = (0u32, 0u32);
+                if s.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
+                    failed = true;
+                    break;
+                }
+                // AUDCLNT_BUFFERFLAGS_SILENT（flags & 2）的包不含有效数据，跳过即可，之后按墙钟补静音
+                if keep && flags & 2 == 0 && !data.is_null() {
+                    let bytes = std::slice::from_raw_parts(data, frames as usize * s.bytes_per_frame);
+                    s.conv.push(bytes, &mut self.pending);
+                }
+                let _ = s.capture.ReleaseBuffer(frames);
+            }
+        }
+        if failed {
+            self.stream = None; // 设备被拔掉等：之后只补静音
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(s) = &self.stream {
+            unsafe {
+                let _ = s.client.Stop();
+            }
+        }
+    }
+}
+
+/// 音频线程：采集系统声音 / 麦克风，转成 48k 立体声 16 位，混音后送入编码器。
+/// 设备没有数据时（例如没有声音在播放）按墙钟补静音，保证音频时间线连续、与视频对齐；
+/// 多路来源各自补齐到同一时间线，再逐采样相加（饱和）。
 fn run_audio(shared: Arc<Shared>, enc: Arc<Mutex<VideoEncoder>>, video_t0: Arc<OnceLock<Instant>>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mut lb = unsafe { open_loopback().ok() };
-    if let Some(l) = &lb {
-        unsafe {
-            if l.client.Start().is_err() {
-                lb = None; // 采集启动失败：退化为纯静音轨，保证编码流程不卡住
-            }
-        }
+    let mut sources: Vec<AudioSource> = Vec::new();
+    if shared.audio_active.load(Ordering::Relaxed) {
+        sources.push(AudioSource::open(true));
     }
-    let mut pending: Vec<i16> = Vec::new();
+    if shared.mic_active.load(Ordering::Relaxed) {
+        sources.push(AudioSource::open(false));
+    }
+    if sources.is_empty() {
+        return;
+    }
+    let rate = crate::audio::OUT_RATE as u64;
     let mut sent_frames: u64 = 0;
     while !shared.stop.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(10));
-        // 1) 取走设备里已有的数据
-        if let Some(l) = &mut lb {
-            let mut failed = false;
-            unsafe {
-                loop {
-                    match l.capture.GetNextPacketSize() {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(_) => {
-                            failed = true;
-                            break;
-                        }
-                    }
-                    let mut data: *mut u8 = std::ptr::null_mut();
-                    let (mut frames, mut flags) = (0u32, 0u32);
-                    if l.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
-                        failed = true;
-                        break;
-                    }
-                    if video_t0.get().is_some() {
-                        // AUDCLNT_BUFFERFLAGS_SILENT（flags & 2）的包不含有效数据，跳过即可，下面按墙钟补静音
-                        if flags & 2 == 0 && !data.is_null() {
-                            let bytes = std::slice::from_raw_parts(data, frames as usize * l.bytes_per_frame);
-                            l.conv.push(bytes, &mut pending);
-                        }
-                    } // 视频还没开始：丢弃，保证与视频同时起步
-                    let _ = l.capture.ReleaseBuffer(frames);
-                }
-            }
-            if failed {
-                lb = None; // 设备被拔掉等：之后只补静音
+        let started = video_t0.get().copied();
+        for s in &mut sources {
+            s.drain(started.is_some());
+        }
+        let Some(t0) = started else { continue };
+        // 按墙钟补静音，使每一路的总帧数都跟上视频时间线；某一路跑得太靠前（超过 2 秒）则丢弃多余的旧数据
+        let target = (t0.elapsed().as_secs_f64() * rate as f64) as u64;
+        for s in &mut sources {
+            let have = sent_frames + (s.pending.len() / 2) as u64;
+            if target > have {
+                s.pending.extend(std::iter::repeat_n(0i16, ((target - have) as usize) * 2));
+            } else if have - target > 2 * rate {
+                let excess = (have - target - rate) as usize * 2;
+                s.pending.drain(..excess.min(s.pending.len()));
             }
         }
-        // 2) 按墙钟补静音，使音频总帧数始终跟上视频时间线
-        let Some(t0) = video_t0.get() else { continue };
-        let target = (t0.elapsed().as_secs_f64() * crate::audio::OUT_RATE as f64) as u64;
-        let have = sent_frames + (pending.len() / 2) as u64;
-        if target > have {
-            pending.extend(std::iter::repeat_n(0i16, ((target - have) as usize) * 2));
+        // 送出所有来源都已具备的那一段
+        let n = sources.iter().map(|s| s.pending.len()).min().unwrap_or(0) & !1;
+        if n == 0 {
+            continue;
         }
-        // 3) 送入编码器
-        if !pending.is_empty() {
-            let bytes: Vec<u8> = pending.iter().flat_map(|s| s.to_le_bytes()).collect();
-            sent_frames += (pending.len() / 2) as u64;
-            pending.clear();
-            if lock(&enc).send_audio_buffer(&bytes, 0).is_err() {
-                break;
-            }
+        let mut mixed = sources[0].pending[..n].to_vec();
+        for s in &sources[1..] {
+            crate::audio::mix_into(&mut mixed, &s.pending[..n]);
+        }
+        for s in &mut sources {
+            s.pending.drain(..n);
+        }
+        sent_frames += (n / 2) as u64;
+        let bytes: Vec<u8> = mixed.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if lock(&enc).send_audio_buffer(&bytes, 0).is_err() {
+            break;
         }
     }
-    if let Some(l) = &lb {
-        unsafe {
-            let _ = l.client.Stop();
-        }
+    for s in &sources {
+        s.stop();
     }
 }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="JiXian.JsRec" version="0.7.0.0"/>
+  <assemblyIdentity type="win32" name="JiXian.JsRec" version="0.8.0.0"/>
   <description>极限录屏</description>
   <dependency>
     <dependentAssembly>

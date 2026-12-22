@@ -80,6 +80,13 @@ impl Converter {
     }
 }
 
+/// 把 src 混入 dst（逐采样饱和相加，不会回绕）。两者按较短的长度处理。
+pub fn mix_into(dst: &mut [i16], src: &[i16]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = d.saturating_add(*s);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +133,13 @@ mod tests {
         let mut out = vec![];
         c.push(&f32_bytes(&[1.0; 6]), &mut out);
         assert_eq!(out, vec![32767, 32767]);
+    }
+
+    #[test]
+    fn mixing_saturates_instead_of_wrapping() {
+        let mut a = [1000i16, -1000, 30000, -30000];
+        mix_into(&mut a, &[500, 500, 30000, -30000, 777]);
+        assert_eq!(a, [1500, -500, i16::MAX, i16::MIN]);
     }
 
     #[test]
