@@ -1,10 +1,11 @@
 //! 极限录屏 · 界面
 //!
-//! 三个置顶窗口各司其职，并且都设置了 WDA_EXCLUDEFROMCAPTURE（不会被录进视频）：
+//! 几个置顶窗口各司其职，并且都设置了 WDA_EXCLUDEFROMCAPTURE（不会被录进视频）：
 //! - **暗化层 dim**：覆盖整个虚拟桌面的分层窗口，只负责把选区以外调暗、画录制红框；平时鼠标穿透。
 //!   「框选 / 选窗口」时才临时接收鼠标。
 //! - **选框层 sel**：选区外一圈细边框 + 8 个白色拖动手柄；只有这一圈（以及肉眼不可见的 alpha=1 热区）能点，
 //!   内部完全透明穿透，所以不会妨碍操作/拖动桌面上的其它窗口。
+//! - **画笔层 ink**：录制中按 Ctrl+1 时盖在录制范围上，接收鼠标拖出箭头；再按一次收起。
 //! - **标题栏 bar**：独立窗口，始终在选框外侧（上方；上方放不下就放下方），图标按钮：选择 / 设定 / 摄像机(录制) / 最小化 / 关闭。
 
 use std::cell::RefCell;
@@ -31,9 +32,11 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCSTR, PCWSTR, w};
 
+use crate::annotate::{self, Mask, Shape, Tool};
 use crate::config::Config;
 use crate::geom::{self, Hit, MIN_SIZE, Rc};
 use crate::ico;
+use crate::keys::{self, KeyCast};
 use crate::recorder::{self, Control, RecCfg, Shared, Source};
 
 // ───────────────────────── 常量 ─────────────────────────
@@ -45,10 +48,16 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 const TIMER_REC: usize = 1;
 const TIMER_TRACK: usize = 3;
 const HOTKEY_ID: i32 = 1;
+// 只在录制期间注册，平时不占用其它程序的 Ctrl+1 / Ctrl+2
+const HOTKEY_DRAW: i32 = 2;
+const HOTKEY_ZOOM: i32 = 3;
+const TIMER_ZOOM: usize = 4;
+/// 放大范围提示框颜色
+const AMBER: (u8, u8, u8) = (255, 196, 0);
 
 // 逻辑像素（96dpi），使用时乘以系统缩放
 const BAR_H: i32 = 36;
-const BAR_MIN_W: i32 = 300;
+const BAR_MIN_W: i32 = 338;
 const BAR_GAP: i32 = 10; // 标题栏与选框的间距
 const HIT_M: i32 = 8; // 选框边缘的可点击范围
 const CELL_W: i32 = 36; // 标题栏图标按钮宽度
@@ -69,6 +78,11 @@ const IDM_TRAY: u32 = 132;
 const IDM_TRAY_SHOW: u32 = 170;
 const IDM_TRAY_EXIT: u32 = 171;
 const IDM_CLICKFX: u32 = 131;
+const IDM_KEYS: u32 = 133;
+const IDM_TOOL0: u32 = 180; // 180..=182 = 箭头/方框/文字
+const IDM_UNDO: u32 = 183;
+const IDM_CLEAR: u32 = 184;
+const IDM_MARK_OFF: u32 = 185;
 const IDM_HOTKEY: u32 = 140;
 const IDM_SAVEDIR: u32 = 141;
 
@@ -169,6 +183,7 @@ struct WinInfo {
 enum Hot {
     None,
     Select,
+    Mark,
     Settings,
     Rec,
     Mic,
@@ -180,6 +195,7 @@ enum Hot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuKind {
     Select,
+    Mark,
     Settings,
 }
 
@@ -220,6 +236,8 @@ struct Rec {
     hook: Option<HHOOK>,
     started: Instant,
     audio_checked: bool,
+    /// 已画在暗化层上的放大范围
+    view: Option<Rc>,
 }
 
 struct Dib {
@@ -273,6 +291,19 @@ struct App {
     frame: HWND,
     dim: HWND,
     selw: HWND,
+    ink: HWND,
+    /// 画笔层位图与屏幕范围；Some = 正在画箭头
+    ink_dib: Option<(Dib, Rc)>,
+    /// 鼠标正按着拖一个箭头 / 方框
+    ink_down: bool,
+    annotating: bool,
+    tool: Tool,
+    marks: Arc<Mutex<Vec<Shape>>>,
+    /// 正在输入的文字，以及输入前的前台窗口
+    typing: Option<(Vec<u16>, isize)>,
+    keyw: HWND,
+    keycast: KeyCast,
+    key_hook: Option<HHOOK>,
     hinst: HINSTANCE,
     icon: HICON,
     in_tray: bool,
@@ -311,6 +342,7 @@ struct App {
 
 struct TitleLayout {
     sel: Rc,
+    mark: Rc,
     set: Rc,
     mid: Rc,
     rec: Rc,
@@ -328,6 +360,9 @@ struct MenuState {
     fps: u32,
     highlight: bool,
     click_fx: bool,
+    keys: bool,
+    /// Some = 正在标注
+    tool: Option<Tool>,
     quality: u8,
     hardware: bool,
     tray: bool,
@@ -502,7 +537,137 @@ fn hotkey_text(mods: u32, vk: u32) -> String {
     parts.join("+")
 }
 
+// ───────────────────────── 键盘钩子 ─────────────────────────
+
+static KEY_EVENTS: Mutex<Vec<(u32, u8)>> = Mutex::new(Vec::new());
+
+/// 只在录制且开启「按键显示」时安装；内容仅留在内存里用于画面提示。
+unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            let vk = (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode;
+            let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+            let mut mods = 0;
+            for (on, bit) in [
+                (down(VK_CONTROL), keys::CTRL),
+                (down(VK_MENU), keys::ALT),
+                (down(VK_SHIFT), keys::SHIFT),
+                (down(VK_LWIN) || down(VK_RWIN), keys::WIN),
+            ] {
+                if on {
+                    mods |= bit;
+                }
+            }
+            if let Ok(mut q) = KEY_EVENTS.try_lock()
+                && q.len() < 64
+            {
+                q.push((vk, mods));
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+fn install_key_hook() -> Option<HHOOK> {
+    KEY_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    unsafe {
+        let hmod = GetModuleHandleW(PCWSTR::null()).ok()?;
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(HINSTANCE(hmod.0)), 0).ok()
+    }
+}
+
 // ───────────────────────── 绘图辅助 ─────────────────────────
+
+/// 在预乘 alpha 像素上叠加一层颜色（source-over）
+fn over(p: &mut u32, rgb: (u8, u8, u8), alpha: f32) {
+    let a = (alpha * 255.0) as u32;
+    let under = |shift: u32| (((*p >> shift) & 0xFF) * (255 - a) / 255) << shift;
+    *p = premul(rgb.0, rgb.1, rgb.2, a as u8) + (under(24) | under(16) | under(8) | under(0));
+}
+
+/// 把整张位图贴到分层窗口的 (x, y) 处
+fn present(hwnd: HWND, dib: &Dib, x: i32, y: i32) {
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&POINT { x, y }),
+            Some(&SIZE { cx: dib.w, cy: dib.h }),
+            Some(dib.hdc),
+            Some(&POINT::default()),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+    }
+}
+
+/// 用 GDI 把一行文字渲染成覆盖度蒙版；`edge` 为描边半径。空字符串返回 None。
+fn text_mask(text: &str, size: i32, edge: i32) -> Option<Mask> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let font = CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
+        let probe = Dib::new(1, 1)?;
+        let old = SelectObject(probe.hdc, font.into());
+        let mut rc = RECT::default();
+        DrawTextW(probe.hdc, &mut wide, &mut rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(probe.hdc, old);
+        let (w, h) = ((rc.right + edge * 2 + 2).min(4096), rc.bottom + edge * 2);
+        let mask = Dib::new(w, h).map(|mut dib| {
+            let old = SelectObject(dib.hdc, font.into());
+            SetTextColor(dib.hdc, rgb(255, 255, 255));
+            SetBkMode(dib.hdc, TRANSPARENT);
+            let mut at = RECT { left: edge, top: edge, right: w, bottom: h };
+            DrawTextW(dib.hdc, &mut wide, &mut at, DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dib.hdc, old);
+            let _ = GdiFlush();
+            let fill: Vec<u8> = dib.pixels().iter().map(|p| (p >> 8) as u8).collect();
+            // 描边 = 邻域取最大值
+            let mut grown = fill.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let v = fill[(y * w + x) as usize];
+                    if v == 0 || edge == 0 {
+                        continue;
+                    }
+                    for ny in (y - edge).max(0)..=(y + edge).min(h - 1) {
+                        for nx in (x - edge).max(0)..=(x + edge).min(w - 1) {
+                            let g = &mut grown[(ny * w + nx) as usize];
+                            *g = (*g).max(v);
+                        }
+                    }
+                }
+            }
+            Mask { w, h, fill, edge: grown }
+        });
+        let _ = DeleteObject(font.into());
+        mask
+    }
+}
 
 fn fill_rect(px: &mut [u32], stride: usize, clip: Rc, r: Rc, color: u32) {
     if let Some(r) = r.intersect(&clip) {
@@ -783,6 +948,9 @@ impl App {
         if self.sel_visible {
             order.push(self.selw);
         }
+        if self.annotating {
+            order.push(self.ink);
+        }
         order.push(self.frame);
         for h in order {
             unsafe {
@@ -804,6 +972,7 @@ impl App {
         }
         self.refresh_dim(false);
         self.update_sel_window();
+        self.refresh_ink();
         self.place_bar();
         self.repaint();
     }
@@ -815,7 +984,8 @@ impl App {
         let t = self.th();
         let (pad, cw, gap) = (p(4), p(CELL_W), p(2));
         let sel = Rc::new(p(6), pad, p(6) + cw, t - pad);
-        let set = Rc::new(sel.r + gap, pad, sel.r + gap + cw, t - pad);
+        let mark = Rc::new(sel.r + gap, pad, sel.r + gap + cw, t - pad);
+        let set = Rc::new(mark.r + gap, pad, mark.r + gap + cw, t - pad);
         let close = Rc::new(w - p(6) - cw, pad, w - p(6), t - pad);
         // 录制中，摄像机按钮变宽以显示计时
         let rec_w = if self.rec.is_some() { cw + p(52) } else { cw };
@@ -830,7 +1000,7 @@ impl App {
         };
         let mid_r = if self.last_file.is_some() { folder.l } else { rec.l };
         let mid = Rc::new(set.r + p(8), 0, mid_r - p(8), t);
-        TitleLayout { sel, set, mid, rec, mic, audio, close, folder }
+        TitleLayout { sel, mark, set, mid, rec, mic, audio, close, folder }
     }
 
     fn hit_hot(&self, x: i32, y: i32) -> Hot {
@@ -844,6 +1014,8 @@ impl App {
             Hot::Audio
         } else if l.rec.contains(x, y) {
             Hot::Rec
+        } else if l.mark.contains(x, y) {
+            Hot::Mark
         } else if l.sel.contains(x, y) {
             Hot::Select
         } else if l.set.contains(x, y) {
@@ -858,6 +1030,7 @@ impl App {
     fn hot_enabled(&self, h: Hot) -> bool {
         match h {
             Hot::Select | Hot::Settings => !self.busy() && self.op == Op::Idle,
+            Hot::Mark => !self.saving && self.op == Op::Idle,
             Hot::Rec => !self.saving,
             Hot::Close => !self.busy(),
             Hot::Folder => self.last_file.is_some(),
@@ -870,6 +1043,7 @@ impl App {
         if self.hot != Hot::None && self.hot_enabled(self.hot) {
             let hint = match self.hot {
                 Hot::Select => "选择".to_string(),
+                Hot::Mark => "标注".to_string(),
                 Hot::Settings => "设定".to_string(),
                 Hot::Rec if self.rec.is_some() => "停止录制".to_string(),
                 Hot::Rec => format!("开始录制　{}", hotkey_text(self.cfg.hk_mods, self.cfg.hk_vk)),
@@ -899,6 +1073,17 @@ impl App {
         }
         if self.saving {
             return ("正在保存…".into(), C_DIM);
+        }
+        let zoomed = self.rec.as_ref().is_some_and(|r| r.shared.zoom.load(Ordering::Relaxed));
+        let hint = match (self.annotating, zoomed) {
+            _ if self.typing.is_some() => Some("回车完成 · Esc 取消"),
+            (true, true) => Some("标注中 · 已放大"),
+            (true, false) => Some("标注中 · 右键撤销"),
+            (false, true) => Some("已放大 · Ctrl+2 还原"),
+            (false, false) => None,
+        };
+        if let Some(h) = hint {
+            return (h.into(), C_TEXT);
         }
         if let Some((msg, kind)) = &self.notice {
             return (
@@ -932,6 +1117,7 @@ impl App {
             gdi_fill(hdc, Rc::new(0, 0, w, h), C_TITLE);
             for (r, hot) in [
                 (l.sel, Hot::Select),
+                (l.mark, Hot::Mark),
                 (l.set, Hot::Settings),
                 (l.folder, Hot::Folder),
                 (l.mic, Hot::Mic),
@@ -945,12 +1131,21 @@ impl App {
                 let enabled = self.hot_enabled(hot);
                 let hovered = self.hot == hot && enabled;
                 let bg = if hovered { if hot == Hot::Close { C_CLOSE_HOVER } else { C_HOVER } } else { C_TITLE };
-                if hovered {
+                let active = hot == Hot::Mark && self.annotating;
+                let bg = if active { rgb(ACCENT.0, ACCENT.1, ACCENT.2) } else { bg };
+                if hovered || active {
                     gdi_round(hdc, r, p(6), bg);
                 }
                 let col = if enabled { C_TEXT } else { C_DISABLED };
                 match hot {
                     Hot::Select => icon_select(hdc, r, col, s),
+                    Hot::Mark => {
+                        // 铅笔
+                        let (cx, cy) = r.center();
+                        gdi_line(hdc, cx - s / 3, cy + s / 3, cx + s * 3 / 4, cy - s * 3 / 4, (s / 2).max(3), col);
+                        let tip = [(cx - s, cy + s), (cx - s * 2 / 3, cy + s / 5), (cx - s / 5, cy + s * 2 / 3)];
+                        gdi_polygon(hdc, &tip.map(|(x, y)| POINT { x, y }), col);
+                    }
                     Hot::Settings => icon_gear(hdc, r, col, bg, s),
                     Hot::Folder => icon_folder(hdc, r, col, s),
                     Hot::Mic => icon_mic(hdc, r, if enabled && !self.cfg.mic { C_DIM } else { col }, s, self.cfg.mic),
@@ -1019,6 +1214,7 @@ impl App {
         }
         match hot {
             Hot::Select => Some(Action::Menu(MenuKind::Select)),
+            Hot::Mark => Some(Action::Menu(MenuKind::Mark)),
             Hot::Settings => Some(Action::Menu(MenuKind::Settings)),
             Hot::Rec => Some(Action::Record),
             Hot::Audio => Some(Action::ToggleAudio),
@@ -1047,9 +1243,13 @@ impl App {
     // ───────────── 暗化层 ─────────────
 
     fn dim_visuals(&self) -> Vec<(Rc, u8)> {
-        // kind: 0 框选中的新选框  1 窗口悬停  2 窗口已选  3 录制红框（全部只画细边框）
-        if self.rec.is_some() {
-            return vec![(self.frame_rect(), 3)];
+        // kind: 0 框选中的新选框  1 窗口悬停  2 窗口已选  3 录制红框  4 放大范围（全部只画边框）
+        if let Some(rec) = &self.rec {
+            let mut v = vec![(self.frame_rect(), 3)];
+            if let Some(r) = rec.view {
+                v.push((r.inflate(-(self.scale.round() as i32).max(1) * 2), 4));
+            }
+            return v;
         }
         if self.saving {
             return vec![];
@@ -1139,6 +1339,7 @@ impl App {
                 // 框选中的新选框 / 已选窗口：细边框；选窗口时的悬停高亮稍粗一点，便于看清；录制红框
                 0 | 2 => outline(px, stride, clip, r, bw, acc),
                 1 => outline(px, stride, clip, r, bw + 1, acc),
+                4 => outline(px, stride, clip, r, bw * 2, premul(AMBER.0, AMBER.1, AMBER.2, 255)),
                 _ => outline(px, stride, clip, r, bw, premul(RED.0, RED.1, RED.2, 255)),
             }
         }
@@ -1319,6 +1520,7 @@ impl App {
             return;
         }
         self.end_op();
+        self.stop_drawing();
         self.op = op;
         self.hover = None;
         self.draw_rect = None;
@@ -1466,6 +1668,7 @@ impl App {
         self.save_frame();
         self.refresh_dim(true);
         self.update_sel_window();
+        self.refresh_ink();
         self.place_bar();
         self.repaint();
     }
@@ -1511,7 +1714,7 @@ impl App {
         }
     }
 
-    // ───────────── 关闭到托盘 ─────────────
+    // ───────────── 托盘（图标常驻） ─────────────
 
     fn tray_data(&self) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW {
@@ -1552,15 +1755,11 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.frame, SW_HIDE);
         }
-        self.tray_add();
     }
 
+    /// 托盘图标点击 / 「显示」：从托盘恢复；本来就显示着则提到前台
     fn restore_from_tray(&mut self) {
-        if !self.in_tray {
-            return;
-        }
         self.in_tray = false;
-        self.tray_remove();
         unsafe {
             let _ = ShowWindow(self.frame, SW_SHOW);
             if IsIconic(self.frame).as_bool() {
@@ -1576,6 +1775,9 @@ impl App {
     fn set_minimized(&mut self, m: bool) {
         if self.minimized == m {
             return;
+        }
+        if m {
+            self.stop_drawing();
         }
         self.minimized = m;
         unsafe {
@@ -1665,29 +1867,56 @@ impl App {
             hardware: self.cfg.hardware,
             ui_scale: self.scale,
             path,
+            marks: self.marks.clone(),
         });
+        shared.drawing.store(self.annotating, Ordering::Relaxed);
         let control = recorder::start(shared.clone())?;
         let hook = if self.cfg.click_fx { recorder::install_mouse_hook() } else { None };
-        self.rec = Some(Rec { control: Some(control), shared, hook, started: Instant::now(), audio_checked: false });
+        self.rec = Some(Rec {
+            control: Some(control),
+            shared,
+            hook,
+            started: Instant::now(),
+            audio_checked: false,
+            view: None,
+        });
         self.notice = None;
+        self.register_rec_hotkeys();
+        if self.cfg.keys {
+            self.key_hook = install_key_hook();
+        }
         self.save_frame();
         unsafe {
             SetTimer(Some(self.frame), TIMER_REC, 250, None);
+            SetTimer(Some(self.frame), TIMER_ZOOM, 33, None);
         }
         self.refresh_dim(true); // 去掉暗化，只留红框
         self.update_sel_window(); // 隐藏手柄
         self.place_bar();
+        self.raise_all();
         self.repaint();
         Ok(())
     }
 
     fn end_record(&mut self) {
+        self.stop_drawing();
+        self.unregister_rec_hotkeys();
+        if let Some(h) = self.key_hook.take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
+        self.keycast = KeyCast::default();
+        unsafe {
+            let _ = ShowWindow(self.keyw, SW_HIDE);
+        }
         let Some(mut rec) = self.rec.take() else { return };
         if let Some(h) = rec.hook.take() {
             recorder::remove_mouse_hook(h);
         }
         unsafe {
             let _ = KillTimer(Some(self.frame), TIMER_REC);
+            let _ = KillTimer(Some(self.frame), TIMER_ZOOM);
         }
         self.saving = true;
         let control = rec.control.take();
@@ -1772,6 +2001,296 @@ impl App {
         self.end_op();
     }
 
+    // ───────────── 录制中：放大 / 画箭头 ─────────────
+
+    fn register_rec_hotkeys(&mut self) {
+        let mut taken = Vec::new();
+        for (id, key, name) in [(HOTKEY_DRAW, b'1', "Ctrl+1"), (HOTKEY_ZOOM, b'2', "Ctrl+2")] {
+            let mods = MOD_CONTROL | MOD_NOREPEAT;
+            if unsafe { RegisterHotKey(Some(self.frame), id, mods, u32::from(key)) }.is_err() {
+                taken.push(name);
+            }
+        }
+        if !taken.is_empty() {
+            self.set_notice(format!("快捷键 {} 被占用", taken.join("、")), Notice::Err);
+        }
+    }
+
+    fn unregister_rec_hotkeys(&self) {
+        for id in [HOTKEY_DRAW, HOTKEY_ZOOM] {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.frame), id);
+            }
+        }
+    }
+
+    fn toggle_zoom(&mut self) {
+        if let Some(rec) = &self.rec {
+            rec.shared.zoom.fetch_xor(true, Ordering::Relaxed);
+            self.repaint();
+        }
+    }
+
+    /// 收集按键、更新屏幕底部的提示条（屏幕上的这份不会被录进视频，视频里另行合成）
+    fn update_keys(&mut self) {
+        let now = Instant::now();
+        let mut changed = false;
+        let events = std::mem::take(&mut *KEY_EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
+        for (vk, mods) in events {
+            let caps = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
+            changed |= self.keycast.press(vk, mods, caps, now);
+        }
+        changed |= self.keycast.expire(now);
+        if !changed {
+            return;
+        }
+        let mask = text_mask(&self.keycast.text, self.px(24), 0).map(Arc::new);
+        if let Some(rec) = &self.rec
+            && let Ok(mut k) = rec.shared.keys.lock()
+        {
+            *k = mask.clone();
+        }
+        let f = self.frame_rect();
+        let Some((m, mut dib)) = mask.and_then(|m| Dib::new(m.w + m.h, m.h).map(|d| (m, d))) else {
+            unsafe {
+                let _ = ShowWindow(self.keyw, SW_HIDE);
+            }
+            return;
+        };
+        let (w, h) = (dib.w, dib.h);
+        let px = dib.pixels();
+        annotate::draw_label(&m, (w as f32 / 2.0, h as f32), 1.0, (w, h), |x, y, rgb, a| {
+            over(&mut px[(y * w + x) as usize], rgb, a)
+        });
+        let y = f.b - (recorder::KEYS_MARGIN * self.scale) as i32 - h;
+        present(self.keyw, &dib, f.center().0 - w / 2, y);
+        unsafe {
+            let _ = ShowWindow(self.keyw, SW_SHOWNA);
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(self.keyw, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        }
+    }
+
+    /// 更新按键提示，以及放大范围的提示框
+    fn on_fast_tick(&mut self) {
+        self.update_keys();
+        let Some(rec) = &mut self.rec else { return };
+        let view = rec.shared.view.lock().map(|v| *v).unwrap_or(None);
+        let view = view.map(|(x, y, w, h)| Rc::new(x, y, x + w, y + h));
+        if rec.view != view {
+            rec.view = view;
+            self.refresh_dim(false);
+        }
+    }
+
+    // ───────────── 标注（箭头 / 方框 / 文字） ─────────────
+
+    fn toggle_drawing(&mut self) {
+        if self.annotating {
+            self.stop_drawing();
+        } else {
+            self.start_drawing();
+        }
+    }
+
+    fn select_tool(&mut self, tool: Tool) {
+        self.commit_text(true);
+        self.tool = tool;
+        self.start_drawing();
+    }
+
+    fn start_drawing(&mut self) {
+        if self.minimized || self.saving || self.op != Op::Idle {
+            return;
+        }
+        self.annotating = true;
+        if let Some(rec) = &self.rec {
+            rec.shared.drawing.store(true, Ordering::Relaxed);
+        }
+        self.refresh_ink();
+        unsafe {
+            let _ = ShowWindow(self.ink, SW_SHOWNA);
+        }
+        self.raise_all();
+        self.repaint();
+    }
+
+    /// 收起画笔层并清掉所有标注
+    fn stop_drawing(&mut self) {
+        if !self.annotating {
+            return;
+        }
+        self.commit_text(true);
+        self.annotating = false;
+        self.ink_down = false;
+        self.ink_dib = None;
+        if let Some(rec) = &self.rec {
+            rec.shared.drawing.store(false, Ordering::Relaxed);
+        }
+        self.clear_marks();
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = ShowWindow(self.ink, SW_HIDE);
+        }
+        self.repaint();
+    }
+
+    fn marks(&self) -> std::sync::MutexGuard<'_, Vec<Shape>> {
+        self.marks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn clear_marks(&mut self) {
+        self.commit_text(false);
+        self.marks().clear();
+        self.refresh_ink();
+    }
+
+    /// 重画画笔层（位置跟随录制范围）
+    fn refresh_ink(&mut self) {
+        if !self.annotating {
+            return;
+        }
+        let Some(area) = self.frame_rect().intersect(&self.virt) else { return };
+        if self.ink_dib.as_ref().is_none_or(|(_, r)| *r != area) {
+            let Some(d) = Dib::new(area.w(), area.h()) else { return };
+            self.ink_dib = Some((d, area));
+        }
+        let width = recorder::ARROW_W * self.scale;
+        let shapes = self.marks().clone();
+        let Some((dib, _)) = &mut self.ink_dib else { return };
+        let (w, h) = (dib.w, dib.h);
+        let px = dib.pixels();
+        px.fill(HOLE); // 看不见但能接收鼠标
+        for s in shapes {
+            let local = |p: (f32, f32)| (p.0 - area.l as f32, p.1 - area.t as f32);
+            let s = Shape { from: local(s.from), to: local(s.to), ..s };
+            s.rasterize(width, 1.0, (w, h), |x, y, rgb, a| over(&mut px[(y * w + x) as usize], rgb, a));
+        }
+        present(self.ink, dib, area.l, area.t);
+    }
+
+    fn ink_press(&mut self, x: i32, y: i32) {
+        self.commit_text(true);
+        let p = (x as f32, y as f32);
+        self.marks().push(Shape { tool: self.tool, from: p, to: p, mask: None });
+        if self.tool == Tool::Text {
+            let prev = unsafe { GetForegroundWindow() }.0 as isize;
+            self.typing = Some((Vec::new(), prev));
+            unsafe {
+                let _ = SetForegroundWindow(self.ink);
+                let _ = SetFocus(Some(self.ink));
+                let _ = CreateCaret(self.ink, None, 1, self.px(24));
+            }
+            self.render_text(true);
+            self.repaint();
+        } else {
+            self.ink_down = true;
+            unsafe {
+                SetCapture(self.ink);
+            }
+        }
+    }
+
+    /// 重新渲染正在输入的文字（`caret` = 末尾带光标）
+    fn render_text(&mut self, caret: bool) {
+        let Some((buf, _)) = &self.typing else { return };
+        let mut text = String::from_utf16_lossy(buf);
+        if caret {
+            text.push('|');
+        }
+        let mask = text_mask(&text, self.px(26), self.px(2).max(1)).map(Arc::new);
+        let mut origin = (0.0, 0.0);
+        if let Some(last) = self.marks().last_mut() {
+            origin = last.from;
+            last.mask = mask.clone();
+        }
+        // 让输入法候选框跟在文字后面
+        if let (Some(m), Some((_, area))) = (mask, &self.ink_dib) {
+            unsafe {
+                let _ = SetCaretPos(origin.0 as i32 - area.l + m.w, origin.1 as i32 - area.t);
+            }
+        }
+        self.refresh_ink();
+    }
+
+    fn ink_char(&mut self, c: u16) {
+        let Some((buf, _)) = &mut self.typing else { return };
+        match c {
+            13 => return self.commit_text(true),
+            27 => {
+                buf.clear();
+                return self.commit_text(true);
+            }
+            8 => {
+                // 代理对要整对删除
+                if buf.pop().is_some_and(|u| (0xDC00..=0xDFFF).contains(&u)) {
+                    buf.pop();
+                }
+            }
+            32.. => buf.push(c),
+            _ => return,
+        }
+        self.render_text(true);
+    }
+
+    /// 结束文字输入；空文字直接丢弃。`restore` = 把焦点还给原来的窗口
+    fn commit_text(&mut self, restore: bool) {
+        let Some((buf, prev)) = &self.typing else { return };
+        let (empty, prev) = (buf.is_empty(), *prev);
+        if empty {
+            self.marks().pop();
+            self.refresh_ink();
+        } else {
+            self.render_text(false);
+        }
+        self.typing = None;
+        unsafe {
+            let _ = DestroyCaret();
+            if restore {
+                let _ = SetForegroundWindow(HWND(prev as *mut c_void));
+            }
+        }
+        self.repaint();
+    }
+
+    fn ink_drag(&mut self, x: i32, y: i32) {
+        if !self.ink_down {
+            return;
+        }
+        if let Some(last) = self.marks().last_mut() {
+            last.to = (x as f32, y as f32);
+        }
+        self.refresh_ink();
+    }
+
+    fn ink_release(&mut self) {
+        if !self.ink_down {
+            return;
+        }
+        self.ink_down = false;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        // 只点了一下、没拖开的不算
+        let min = 8.0 * self.scale;
+        {
+            let mut m = self.marks();
+            if m.last().is_some_and(|l| l.len() < min) {
+                m.pop();
+            }
+        }
+        self.refresh_ink();
+    }
+
+    fn ink_undo(&mut self) {
+        if self.ink_down {
+            return;
+        }
+        self.commit_text(true);
+        self.marks().pop();
+        self.refresh_ink();
+    }
+
     // ───────────── 快捷键 ─────────────
 
     fn unregister_hotkey(&mut self) {
@@ -1819,7 +2338,11 @@ impl App {
     fn menu_state(&self, kind: MenuKind) -> MenuState {
         let o = self.outer_rect();
         let l = self.title_layout(o.w());
-        let item = if kind == MenuKind::Select { l.sel } else { l.set };
+        let item = match kind {
+            MenuKind::Select => l.sel,
+            MenuKind::Mark => l.mark,
+            MenuKind::Settings => l.set,
+        };
         let inner = self.frame_rect();
         let wa = work_area_at(o.center().0, o.center().1);
         let up = o.t > (wa.t + wa.b) / 2;
@@ -1834,6 +2357,8 @@ impl App {
             fps: self.cfg.fps,
             highlight: self.cfg.highlight,
             click_fx: self.cfg.click_fx,
+            keys: self.cfg.keys,
+            tool: self.annotating.then_some(self.tool),
             inner: (inner.w(), inner.h()),
             tray: self.cfg.tray,
         }
@@ -1876,6 +2401,18 @@ fn show_menu(kind: MenuKind) {
                     add_sub(menu, sub, "分辨率");
                 }
             }
+            MenuKind::Mark => {
+                for (i, (t, name)) in
+                    [(Tool::Arrow, "箭头"), (Tool::Rect, "方框"), (Tool::Text, "文字")].iter().enumerate()
+                {
+                    add_item(menu, chk(st.tool == Some(*t)), IDM_TOOL0 + i as u32, name);
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let off = if st.tool.is_some() { MF_UNCHECKED } else { MF_GRAYED };
+                add_item(menu, off, IDM_UNDO, "撤销");
+                add_item(menu, off, IDM_CLEAR, "清除");
+                add_item(menu, off, IDM_MARK_OFF, "退出标注");
+            }
             MenuKind::Settings => {
                 if let Ok(sub) = CreatePopupMenu() {
                     for (i, f) in FPS_LIST.iter().enumerate() {
@@ -1896,6 +2433,7 @@ fn show_menu(kind: MenuKind) {
                 }
                 add_item(menu, chk(st.highlight), IDM_HIGHLIGHT, "鼠标高亮");
                 add_item(menu, chk(st.click_fx), IDM_CLICKFX, "点击效果");
+                add_item(menu, chk(st.keys), IDM_KEYS, "按键显示");
                 add_item(menu, chk(st.tray), IDM_TRAY, "关闭到托盘");
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 add_item(menu, MF_UNCHECKED, IDM_HOTKEY, "快捷键");
@@ -1969,6 +2507,24 @@ fn handle_cmd(cmd: u32) {
                 a.cfg.click_fx = !a.cfg.click_fx;
                 a.cfg.save();
             });
+        }
+        IDM_KEYS => {
+            with(|a| {
+                a.cfg.keys = !a.cfg.keys;
+                a.cfg.save();
+            });
+        }
+        c if (IDM_TOOL0..IDM_TOOL0 + 3).contains(&c) => {
+            with(|a| a.select_tool([Tool::Arrow, Tool::Rect, Tool::Text][(c - IDM_TOOL0) as usize]));
+        }
+        IDM_UNDO => {
+            with(|a| a.ink_undo());
+        }
+        IDM_CLEAR => {
+            with(|a| a.clear_marks());
+        }
+        IDM_MARK_OFF => {
+            with(|a| a.stop_drawing());
         }
         IDM_HOTKEY => open_dialog(DlgKind::Hotkey),
         IDM_SAVEDIR => {
@@ -2465,6 +3021,9 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     TIMER_REC => {
                         with(|a| a.on_tick());
                     }
+                    TIMER_ZOOM => {
+                        with(|a| a.on_fast_tick());
+                    }
                     TIMER_TRACK => {
                         with(|a| a.on_track());
                     }
@@ -2473,7 +3032,12 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 LRESULT(0)
             }
             WM_HOTKEY => {
-                with(|a| a.toggle_record());
+                match wparam.0 as i32 {
+                    HOTKEY_ID => with(|a| a.toggle_record()),
+                    HOTKEY_DRAW => with(|a| a.toggle_drawing()),
+                    HOTKEY_ZOOM => with(|a| a.toggle_zoom()),
+                    _ => None,
+                };
                 LRESULT(0)
             }
             WM_SAVED => {
@@ -2508,24 +3072,21 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
                 // 资源管理器重启后托盘图标会丢失，重新添加
-                with(|a| {
-                    if a.in_tray {
-                        a.tray_add();
-                    }
-                });
+                with(|a| a.tray_add());
                 LRESULT(0)
             }
             WM_DESTROY => {
                 let hs = with(|a| {
                     a.tray_remove();
                     a.unregister_hotkey();
+                    a.unregister_rec_hotkeys();
+                    a.stop_drawing();
                     a.end_op();
                     a.save_frame();
-                    (a.dim, a.selw)
+                    [a.dim, a.selw, a.ink, a.keyw]
                 });
-                if let Some((d, s)) = hs {
-                    let _ = DestroyWindow(d);
-                    let _ = DestroyWindow(s);
+                for h in hs.into_iter().flatten() {
+                    let _ = DestroyWindow(h);
                 }
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -2563,6 +3124,46 @@ unsafe extern "system" fn dim_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     _ => IDC_ARROW,
                 };
                 if let Ok(c) = LoadCursorW(None, idc) {
+                    SetCursor(Some(c));
+                }
+                LRESULT(1)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+unsafe extern "system" fn ink_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_LBUTTONDOWN => {
+                let (x, y) = cursor_pos();
+                with(|a| a.ink_press(x, y));
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = cursor_pos();
+                with(|a| a.ink_drag(x, y));
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                with(|a| a.ink_release());
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                with(|a| a.ink_undo()); // 右键撤销上一个标注
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                with(|a| a.ink_char(wparam.0 as u16));
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                with(|a| a.commit_text(false));
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if let Ok(c) = LoadCursorW(None, IDC_CROSS) {
                     SetCursor(Some(c));
                 }
                 LRESULT(1)
@@ -2682,7 +3283,8 @@ pub fn run() {
         let icon = load_icon(hinst, GetSystemMetricsForDpi(SM_CXSMICON, dpi)); // 小图标：托盘 / 标题栏
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let classes: [(&str, WndProc, HBRUSH); 4] = [
+        let classes: [(&str, WndProc, HBRUSH); 5] = [
+            ("JsRecInk", ink_proc, HBRUSH::default()),
             ("JsRecBar", bar_proc, HBRUSH::default()),
             ("JsRecDim", dim_proc, HBRUSH::default()),
             ("JsRecSel", sel_proc, HBRUSH::default()),
@@ -2741,6 +3343,36 @@ pub fn run() {
             None,
         )
         .expect("create sel");
+        let ink = CreateWindowExW(
+            ex_layer,
+            w!("JsRecInk"),
+            w!("JsRec Ink"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("create ink");
+        let keyw = CreateWindowExW(
+            ex_layer | WS_EX_TRANSPARENT,
+            w!("JsRecDim"),
+            w!("JsRec Keys"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("create keys");
         let bar = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_APPWINDOW,
             w!("JsRecBar"),
@@ -2756,7 +3388,7 @@ pub fn run() {
             None,
         )
         .expect("create bar");
-        for h in [dim, selw, bar] {
+        for h in [dim, selw, ink, keyw, bar] {
             let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
         }
         let no_border: u32 = DWMWA_COLOR_NONE;
@@ -2810,6 +3442,16 @@ pub fn run() {
             frame: bar,
             dim,
             selw,
+            ink,
+            ink_dib: None,
+            ink_down: false,
+            annotating: false,
+            tool: Tool::default(),
+            marks: Arc::default(),
+            typing: None,
+            keyw,
+            keycast: KeyCast::default(),
+            key_hook: None,
             hinst,
             icon,
             in_tray: false,
@@ -2848,6 +3490,7 @@ pub fn run() {
             let _ = ShowWindow(a.frame, SW_SHOW);
             a.place_bar();
             a.raise_all();
+            a.tray_add();
             if !a.ensure_hotkey() {
                 a.set_notice(
                     format!("快捷键 {} 被占用，可在「设定」中更换", hotkey_text(a.cfg.hk_mods, a.cfg.hk_vk)),

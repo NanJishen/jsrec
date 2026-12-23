@@ -44,6 +44,7 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
+use crate::annotate::{self, Mask, Shape, Zoom};
 use crate::effects::{self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Canvas, RIPPLE_SECS, Ripple};
 
 type DynErr = Box<dyn std::error::Error + Send + Sync>;
@@ -141,6 +142,8 @@ pub struct RecCfg {
     /// 系统 DPI 缩放（1.0 = 96dpi），用于特效尺寸
     pub ui_scale: f32,
     pub path: PathBuf,
+    /// 标注（屏幕坐标），与界面共享
+    pub marks: Arc<Mutex<Vec<Shape>>>,
 }
 
 #[derive(Default)]
@@ -160,6 +163,14 @@ pub struct Shared {
     pub audio_active: AtomicBool,
     /// 同上，麦克风
     pub mic_active: AtomicBool,
+    /// Ctrl+2：鼠标处放大
+    pub zoom: AtomicBool,
+    /// 正在标注（此时放大画面停止跟随，点击不产生涟漪）
+    pub drawing: AtomicBool,
+    /// 按键提示条内容（None = 不显示）
+    pub keys: Mutex<Option<Arc<Mask>>>,
+    /// 放大时的可见范围（屏幕坐标 x, y, w, h），供界面画提示框
+    pub view: Mutex<Option<(i32, i32, i32, i32)>>,
     pacer: Mutex<Option<JoinHandle<Result<(), String>>>>,
 }
 
@@ -172,6 +183,10 @@ impl Shared {
             error: Mutex::new(None),
             audio_active: AtomicBool::new(false),
             mic_active: AtomicBool::new(false),
+            zoom: AtomicBool::new(false),
+            drawing: AtomicBool::new(false),
+            keys: Mutex::new(None),
+            view: Mutex::new(None),
             pacer: Mutex::new(None),
         })
     }
@@ -313,6 +328,11 @@ pub fn finish(control: Control, shared: &Arc<Shared>) -> Result<PathBuf, String>
 
 // ───────────────────────── 定时合成线程 ─────────────────────────
 
+/// 箭头杆的粗细（逻辑像素）
+pub const ARROW_W: f32 = 6.0;
+/// 按键提示条距画面底边（逻辑像素）
+pub const KEYS_MARGIN: f32 = 32.0;
+
 fn window_origin(hwnd: isize) -> Option<(i32, i32)> {
     let mut rc = RECT::default();
     unsafe {
@@ -390,6 +410,7 @@ fn run_pacer(shared: Arc<Shared>, enc: VideoEncoder) -> Result<(), String> {
     let mut n: u64 = 0;
     let mut ripples: Vec<(f32, f32, u8, Instant)> = Vec::new();
     let mut result: Result<(), String> = Ok(());
+    let mut zoom = Zoom::default();
 
     while !shared.stop.load(Ordering::Relaxed) {
         n += 1;
@@ -398,8 +419,16 @@ fn run_pacer(shared: Arc<Shared>, enc: VideoEncoder) -> Result<(), String> {
             break;
         }
 
+        let origin = match cfg.source {
+            Source::Region { origin, .. } => Some(origin),
+            Source::Window { hwnd } => window_origin(hwnd),
+        };
+        let mut p = POINT::default();
+        let pointer = unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y));
+        let drawing = shared.drawing.load(Ordering::Relaxed);
+
         // ── 1) 取最新帧，缩放/拷贝到输出缓冲（自下而上）
-        let (sw, sh, dw, dh, dx0, dy0);
+        let (sw, sh, dw, dh, dx0, dy0, view);
         {
             let lat = lock(&shared.latest);
             if !lat.has {
@@ -421,61 +450,87 @@ fn run_pacer(shared: Arc<Shared>, enc: VideoEncoder) -> Result<(), String> {
                 dy0 = (oh - dh) / 2;
                 out.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
             }
-            for y in 0..dh {
-                let sy = y * sh / dh;
-                let srow = &lat.data[sy * sw * 4..(sy + 1) * sw * 4];
-                let orow = oh - 1 - (dy0 + y);
-                let dst = &mut out[(orow * ow + dx0) * 4..(orow * ow + dx0 + dw) * 4];
-                if dw == sw {
-                    dst.copy_from_slice(srow);
-                } else {
-                    for x in 0..dw {
-                        let sx = x * sw / dw;
-                        dst[x * 4..x * 4 + 4].copy_from_slice(&srow[sx * 4..sx * 4 + 4]);
+            let local = origin.zip(pointer).and_then(|((ox, oy), (x, y))| {
+                let (lx, ly) = (x - ox, y - oy);
+                (lx >= 0 && ly >= 0 && (lx as usize) < sw && (ly as usize) < sh).then_some((lx as f32, ly as f32))
+            });
+            let on = shared.zoom.load(Ordering::Relaxed);
+            zoom.step(on, drawing, local, (sw as f32, sh as f32), frame_dur.as_secs_f32());
+            view = zoom.view(sw as f32, sh as f32);
+            if zoom.active() {
+                annotate::blit_zoomed(&lat.data, (sw, sh), view, &mut out, (ow, oh), (dx0, dy0, dw, dh));
+            } else {
+                for y in 0..dh {
+                    let sy = y * sh / dh;
+                    let srow = &lat.data[sy * sw * 4..(sy + 1) * sw * 4];
+                    let orow = oh - 1 - (dy0 + y);
+                    let dst = &mut out[(orow * ow + dx0) * 4..(orow * ow + dx0 + dw) * 4];
+                    if dw == sw {
+                        dst.copy_from_slice(srow);
+                    } else {
+                        for x in 0..dw {
+                            let sx = x * sw / dw;
+                            dst[x * 4..x * 4 + 4].copy_from_slice(&srow[sx * 4..sx * 4 + 4]);
+                        }
                     }
                 }
             }
         }
+        *lock(&shared.view) = origin.filter(|_| zoom.active()).map(|(ox, oy)| {
+            (ox + view.0.round() as i32, oy + view.1.round() as i32, view.2.round() as i32, view.3.round() as i32)
+        });
 
-        // ── 2) 鼠标高亮 + 点击效果
-        if cfg.highlight || cfg.click_fx {
-            let origin = match cfg.source {
-                Source::Region { origin, .. } => Some(origin),
-                Source::Window { hwnd } => window_origin(hwnd),
+        // ── 2) 箭头 + 鼠标高亮 + 点击效果
+        if let Some((ox, oy)) = origin {
+            let (vx, vy, vw, _) = view;
+            let scale = dw as f32 / vw;
+            // 屏幕坐标 → 输出画布坐标（可能落在画面外）
+            let project = |sx: f32, sy: f32| {
+                (dx0 as f32 + (sx - ox as f32 - vx) * scale, dy0 as f32 + (sy - oy as f32 - vy) * scale)
             };
-            if let Some((ox, oy)) = origin {
-                let scale = dw as f32 / sw as f32;
-                let map = |sx: i32, sy: i32| -> Option<(f32, f32)> {
-                    let (lx, ly) = (sx - ox, sy - oy);
-                    (lx >= 0 && ly >= 0 && (lx as usize) < sw && (ly as usize) < sh)
-                        .then_some((dx0 as f32 + lx as f32 * scale, dy0 as f32 + ly as f32 * scale))
-                };
-                // 新点击 → 涟漪
-                for ev in lock(&EVENTS).drain(..) {
-                    if cfg.click_fx {
-                        ripples.push((ev.x as f32, ev.y as f32, ev.button, Instant::now()));
-                    }
+            let map = |sx: i32, sy: i32| -> Option<(f32, f32)> {
+                let (x, y) = project(sx as f32, sy as f32);
+                (x >= dx0 as f32 && y >= dy0 as f32 && x < (dx0 + dw) as f32 && y < (dy0 + dh) as f32).then_some((x, y))
+            };
+            let mut canvas = Canvas { buf: &mut out, w: ow as i32, h: oh as i32 };
+            for s in lock(&cfg.marks).iter() {
+                let s = Shape { from: project(s.from.0, s.from.1), to: project(s.to.0, s.to.1), ..s.clone() };
+                s.rasterize(ARROW_W * cfg.ui_scale * scale, scale, (ow as i32, oh as i32), |x, y, rgb, alpha| {
+                    canvas.blend(x, y, rgb, alpha)
+                });
+            }
+            // 新点击 → 涟漪（画箭头时的点击不算）
+            for ev in lock(&EVENTS).drain(..) {
+                if cfg.click_fx && !drawing {
+                    ripples.push((ev.x as f32, ev.y as f32, ev.button, Instant::now()));
                 }
-                ripples.retain(|r| r.3.elapsed().as_secs_f32() < RIPPLE_SECS);
+            }
+            ripples.retain(|r| r.3.elapsed().as_secs_f32() < RIPPLE_SECS);
+            if cfg.highlight || cfg.click_fx {
                 let active: Vec<Ripple> = ripples
                     .iter()
                     .filter_map(|&(x, y, button, t0)| {
                         map(x as i32, y as i32).map(|(x, y)| Ripple { x, y, button, age: t0.elapsed().as_secs_f32() })
                     })
                     .collect();
-                let mut p = POINT::default();
-                let cursor = unsafe { GetCursorPos(&mut p) }.ok().and_then(|_| map(p.x, p.y));
-                let mut canvas = Canvas { buf: &mut out, w: ow as i32, h: oh as i32 };
                 effects::draw(
                     &mut canvas,
-                    cursor,
-                    PRESSED.load(Ordering::Relaxed),
+                    pointer.and_then(|(x, y)| map(x, y)),
+                    if drawing { 0 } else { PRESSED.load(Ordering::Relaxed) },
                     &active,
                     cfg.ui_scale * scale.max(0.5),
                     cfg.highlight,
                     cfg.click_fx,
                 );
             }
+        }
+
+        // 按键提示条：固定在画面底部居中，不随放大移动
+        if let Some(m) = lock(&shared.keys).clone() {
+            let k = dw as f32 / sw as f32;
+            let pos = ((dx0 + dw / 2) as f32, (dy0 + dh) as f32 - KEYS_MARGIN * cfg.ui_scale * k);
+            let mut canvas = Canvas { buf: &mut out, w: ow as i32, h: oh as i32 };
+            annotate::draw_label(&m, pos, k, (ow as i32, oh as i32), |x, y, rgb, a| canvas.blend(x, y, rgb, a));
         }
 
         // ── 3) 送入编码器（时间戳单位 100ns，使用真实流逝时间）

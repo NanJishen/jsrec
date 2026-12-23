@@ -15,7 +15,7 @@ pub struct Canvas<'a> {
 
 impl Canvas<'_> {
     #[inline]
-    fn blend(&mut self, x: i32, y: i32, rgb: (u8, u8, u8), a: f32) {
+    pub fn blend(&mut self, x: i32, y: i32, rgb: (u8, u8, u8), a: f32) {
         if a <= 0.0 || x < 0 || y < 0 || x >= self.w || y >= self.h {
             return;
         }

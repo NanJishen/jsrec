@@ -7,6 +7,8 @@ pub struct Config {
     pub fps: u32,
     pub highlight: bool,
     pub click_fx: bool,
+    /// 录制时在画面底部显示按键
+    pub keys: bool,
     /// 画质：0 原画 / 1 高清 / 2 普通
     pub quality: u8,
     /// 编码器：true = GPU（硬件加速，没有硬件编码器时系统自动回退），false = CPU（软件编码）
@@ -31,6 +33,7 @@ impl Default for Config {
             fps: 30,
             highlight: true,
             click_fx: true,
+            keys: false,
             quality: 1,
             hardware: true,
             tray: false,
@@ -73,6 +76,7 @@ impl Config {
                 }
                 "highlight" => c.highlight = v == "1",
                 "click_fx" => c.click_fx = v == "1",
+                "keys" => c.keys = v == "1",
                 "hardware" => c.hardware = v != "0",
                 "tray" => c.tray = v == "1",
                 "audio" => c.audio = v != "0",
@@ -113,6 +117,7 @@ impl Config {
             self.hk_mods,
             self.hk_vk
         );
+        s.push_str(&format!("keys={}\n", self.keys as u8));
         if let Some(d) = &self.save_dir {
             s += &format!("save_dir={}\n", d.display());
         }
@@ -150,6 +155,7 @@ mod tests {
             fps: 60,
             highlight: false,
             click_fx: true,
+            keys: true,
             quality: 0,
             hardware: false,
             tray: true,
