@@ -5,7 +5,7 @@
 //!   「框选 / 选窗口」时才临时接收鼠标。
 //! - **选框层 sel**：选区外一圈细边框 + 8 个白色拖动手柄；只有这一圈（以及肉眼不可见的 alpha=1 热区）能点，
 //!   内部完全透明穿透，所以不会妨碍操作/拖动桌面上的其它窗口。
-//! - **画笔层 ink**：录制中按 Ctrl+1 时盖在录制范围上，接收鼠标拖出箭头；再按一次收起。
+//! - **画笔层 ink**：标注时盖在录制范围上，接收鼠标画箭头 / 方框、放置文字。
 //! - **标题栏 bar**：独立窗口，始终在选框外侧（上方；上方放不下就放下方），图标按钮：选择 / 设定 / 摄像机(录制) / 最小化 / 关闭。
 
 use std::cell::RefCell;
@@ -48,9 +48,18 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 const TIMER_REC: usize = 1;
 const TIMER_TRACK: usize = 3;
 const HOTKEY_ID: i32 = 1;
-// 只在录制期间注册，平时不占用其它程序的 Ctrl+1 / Ctrl+2
-const HOTKEY_DRAW: i32 = 2;
-const HOTKEY_ZOOM: i32 = 3;
+// 以下只在录制期间注册，平时不占用其它程序的 Ctrl+数字
+const HOTKEY_TOOL0: i32 = 2; // 2..=4 = Ctrl+1..3 箭头/方框/文字
+const HOTKEY_ZOOM_FOLLOW: i32 = 5;
+const HOTKEY_ZOOM_CORNER: i32 = 6;
+const REC_HOTKEYS: [(i32, u8); 5] = [
+    (HOTKEY_TOOL0, b'1'),
+    (HOTKEY_TOOL0 + 1, b'2'),
+    (HOTKEY_TOOL0 + 2, b'3'),
+    (HOTKEY_ZOOM_FOLLOW, b'5'),
+    (HOTKEY_ZOOM_CORNER, b'6'),
+];
+const TOOLS: [Tool; 3] = [Tool::Arrow, Tool::Rect, Tool::Text];
 const TIMER_ZOOM: usize = 4;
 /// 放大范围提示框颜色
 const AMBER: (u8, u8, u8) = (255, 196, 0);
@@ -238,6 +247,8 @@ struct Rec {
     audio_checked: bool,
     /// 已画在暗化层上的放大范围
     view: Option<Rc>,
+    /// 区域录制：(显示器, 起始录制范围, 起始选框左上角)
+    region: Option<(Rc, Rc, (i32, i32))>,
 }
 
 struct Dib {
@@ -1074,12 +1085,14 @@ impl App {
         if self.saving {
             return ("正在保存…".into(), C_DIM);
         }
-        let zoomed = self.rec.as_ref().is_some_and(|r| r.shared.zoom.load(Ordering::Relaxed));
+        let zoom = self.rec.as_ref().map_or(0, |r| r.shared.zoom.load(Ordering::Relaxed));
+        let zoomed = zoom != 0;
         let hint = match (self.annotating, zoomed) {
             _ if self.typing.is_some() => Some("回车完成 · Esc 取消"),
             (true, true) => Some("标注中 · 已放大"),
             (true, false) => Some("标注中 · 右键撤销"),
-            (false, true) => Some("已放大 · Ctrl+2 还原"),
+            (false, true) if zoom == recorder::ZOOM_CORNER => Some("已放大 · Ctrl+6 还原"),
+            (false, true) => Some("已放大 · Ctrl+5 还原"),
             (false, false) => None,
         };
         if let Some(h) = hint {
@@ -1232,7 +1245,7 @@ impl App {
             && self.hit_hot(x, y) == Hot::None
             && self.mode == Mode::Region
             && self.op == Op::Idle
-            && !self.busy()
+            && (!self.busy() || self.rec.is_some())
         {
             let p = cursor_pos();
             self.begin_drag(DragKind::BarMove, p, self.frame);
@@ -1494,13 +1507,43 @@ impl App {
         let Some(d) = &self.drag else { return };
         let (dx, dy) = (x - d.start.0, y - d.start.1);
         let r = match d.kind {
-            DragKind::Move | DragKind::BarMove => geom::move_rect(d.start_rect, dx, dy, monitor_rect_at(x, y)),
+            // 录制中不能跨显示器
+            DragKind::Move | DragKind::BarMove => {
+                let bounds = if self.rec.is_some() { d.bounds } else { monitor_rect_at(x, y) };
+                geom::move_rect(d.start_rect, dx, dy, bounds)
+            }
             DragKind::Resize(hx, hy) => geom::resize(d.start_rect, hx, hy, dx, dy, shift_down(), d.bounds),
             DragKind::New => return,
         };
         if r != self.sel {
             self.sel = r;
+            self.follow_region();
             self.relayout();
+        }
+    }
+
+    /// 录制中选框移动后，让抓取范围和按键提示条跟上
+    fn follow_region(&mut self) {
+        let Some(rec) = &self.rec else { return };
+        let Some((mon, area, start)) = rec.region else { return };
+        let dx = (self.sel.l - start.0).clamp((mon.l - area.l).min(0), (mon.r - area.r).max(0));
+        let dy = (self.sel.t - start.1).clamp((mon.t - area.t).min(0), (mon.b - area.b).max(0));
+        if let Ok(mut o) = rec.shared.offset.lock() {
+            *o = (dx, dy);
+        }
+        self.place_keys();
+    }
+
+    /// 按键提示条贴在录制范围底部居中
+    fn place_keys(&self) {
+        let f = self.frame_rect();
+        let mut r = RECT::default();
+        unsafe {
+            if GetWindowRect(self.keyw, &mut r).is_ok() {
+                let x = f.center().0 - (r.right - r.left) / 2;
+                let y = f.b - (recorder::KEYS_MARGIN * self.scale) as i32 - (r.bottom - r.top);
+                let _ = SetWindowPos(self.keyw, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
     }
 
@@ -1818,6 +1861,7 @@ impl App {
     }
 
     fn try_begin_record(&mut self) -> Result<(), String> {
+        let mut region = None;
         let (source, out_w, out_h) = match self.mode {
             Mode::Region => {
                 let inner = self.sel;
@@ -1831,6 +1875,7 @@ impl App {
                 let hmon = unsafe { MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST) };
                 let crop =
                     ((r.l - mon.l) as u32, (r.t - mon.t) as u32, (r.l - mon.l + w) as u32, (r.t - mon.t + h) as u32);
+                region = Some((mon, Rc::new(r.l, r.t, r.l + w, r.t + h), (self.sel.l, self.sel.t)));
                 (Source::Region { monitor: hmon.0 as isize, crop, origin: (r.l, r.t) }, w as u32, h as u32)
             }
             Mode::Window => {
@@ -1879,6 +1924,7 @@ impl App {
             started: Instant::now(),
             audio_checked: false,
             view: None,
+            region,
         });
         self.notice = None;
         self.register_rec_hotkeys();
@@ -2005,10 +2051,10 @@ impl App {
 
     fn register_rec_hotkeys(&mut self) {
         let mut taken = Vec::new();
-        for (id, key, name) in [(HOTKEY_DRAW, b'1', "Ctrl+1"), (HOTKEY_ZOOM, b'2', "Ctrl+2")] {
+        for (id, key) in REC_HOTKEYS {
             let mods = MOD_CONTROL | MOD_NOREPEAT;
             if unsafe { RegisterHotKey(Some(self.frame), id, mods, u32::from(key)) }.is_err() {
-                taken.push(name);
+                taken.push(format!("Ctrl+{}", char::from(key)));
             }
         }
         if !taken.is_empty() {
@@ -2017,16 +2063,18 @@ impl App {
     }
 
     fn unregister_rec_hotkeys(&self) {
-        for id in [HOTKEY_DRAW, HOTKEY_ZOOM] {
+        for (id, _) in REC_HOTKEYS {
             unsafe {
                 let _ = UnregisterHotKey(Some(self.frame), id);
             }
         }
     }
 
-    fn toggle_zoom(&mut self) {
+    /// 同一方式再按一次还原，另一种方式则直接切换
+    fn toggle_zoom(&mut self, mode: u8) {
         if let Some(rec) = &self.rec {
-            rec.shared.zoom.fetch_xor(true, Ordering::Relaxed);
+            let next = if rec.shared.zoom.load(Ordering::Relaxed) == mode { 0 } else { mode };
+            rec.shared.zoom.store(next, Ordering::Relaxed);
             self.repaint();
         }
     }
@@ -2062,12 +2110,10 @@ impl App {
         annotate::draw_label(&m, (w as f32 / 2.0, h as f32), 1.0, (w, h), |x, y, rgb, a| {
             over(&mut px[(y * w + x) as usize], rgb, a)
         });
-        let y = f.b - (recorder::KEYS_MARGIN * self.scale) as i32 - h;
-        present(self.keyw, &dib, f.center().0 - w / 2, y);
+        present(self.keyw, &dib, f.l, f.t);
+        self.place_keys();
         unsafe {
             let _ = ShowWindow(self.keyw, SW_SHOWNA);
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            let _ = SetWindowPos(self.keyw, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
         }
     }
 
@@ -2085,11 +2131,12 @@ impl App {
 
     // ───────────── 标注（箭头 / 方框 / 文字） ─────────────
 
-    fn toggle_drawing(&mut self) {
-        if self.annotating {
+    /// 当前工具的快捷键再按一次退出标注，其它工具的则切换过去（保留已画内容）
+    fn toggle_tool(&mut self, tool: Tool) {
+        if self.annotating && self.tool == tool {
             self.stop_drawing();
         } else {
-            self.start_drawing();
+            self.select_tool(tool);
         }
     }
 
@@ -2198,7 +2245,7 @@ impl App {
         if caret {
             text.push('|');
         }
-        let mask = text_mask(&text, self.px(26), self.px(2).max(1)).map(Arc::new);
+        let mask = text_mask(&text, self.px(26), self.px(1).max(1)).map(Arc::new);
         let mut origin = (0.0, 0.0);
         if let Some(last) = self.marks().last_mut() {
             origin = last.from;
@@ -2403,7 +2450,9 @@ fn show_menu(kind: MenuKind) {
             }
             MenuKind::Mark => {
                 for (i, (t, name)) in
-                    [(Tool::Arrow, "箭头"), (Tool::Rect, "方框"), (Tool::Text, "文字")].iter().enumerate()
+                    [(Tool::Arrow, "箭头\tCtrl+1"), (Tool::Rect, "方框\tCtrl+2"), (Tool::Text, "文字\tCtrl+3")]
+                        .iter()
+                        .enumerate()
                 {
                     add_item(menu, chk(st.tool == Some(*t)), IDM_TOOL0 + i as u32, name);
                 }
@@ -2411,7 +2460,7 @@ fn show_menu(kind: MenuKind) {
                 let off = if st.tool.is_some() { MF_UNCHECKED } else { MF_GRAYED };
                 add_item(menu, off, IDM_UNDO, "撤销");
                 add_item(menu, off, IDM_CLEAR, "清除");
-                add_item(menu, off, IDM_MARK_OFF, "退出标注");
+                add_item(menu, off, IDM_MARK_OFF, "退出");
             }
             MenuKind::Settings => {
                 if let Ok(sub) = CreatePopupMenu() {
@@ -2515,7 +2564,7 @@ fn handle_cmd(cmd: u32) {
             });
         }
         c if (IDM_TOOL0..IDM_TOOL0 + 3).contains(&c) => {
-            with(|a| a.select_tool([Tool::Arrow, Tool::Rect, Tool::Text][(c - IDM_TOOL0) as usize]));
+            with(|a| a.select_tool(TOOLS[(c - IDM_TOOL0) as usize]));
         }
         IDM_UNDO => {
             with(|a| a.ink_undo());
@@ -3034,8 +3083,9 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_HOTKEY => {
                 match wparam.0 as i32 {
                     HOTKEY_ID => with(|a| a.toggle_record()),
-                    HOTKEY_DRAW => with(|a| a.toggle_drawing()),
-                    HOTKEY_ZOOM => with(|a| a.toggle_zoom()),
+                    id @ HOTKEY_TOOL0..=4 => with(|a| a.toggle_tool(TOOLS[(id - HOTKEY_TOOL0) as usize])),
+                    HOTKEY_ZOOM_FOLLOW => with(|a| a.toggle_zoom(recorder::ZOOM_FOLLOW)),
+                    HOTKEY_ZOOM_CORNER => with(|a| a.toggle_zoom(recorder::ZOOM_CORNER)),
                     _ => None,
                 };
                 LRESULT(0)

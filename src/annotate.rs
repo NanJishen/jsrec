@@ -10,8 +10,8 @@ const ZOOM_SECS: f32 = 0.25;
 const FOLLOW: f32 = 12.0;
 
 /// 箭头颜色与描边
-const ARROW: (u8, u8, u8) = (255, 59, 48);
-const EDGE: (u8, u8, u8) = (255, 255, 255);
+const ARROW: (u8, u8, u8) = (255, 175, 120); // #ffaf78
+const EDGE: (u8, u8, u8) = (0, 0, 0);
 
 /// 缩放状态。`anchor` 是被放大的那一点（源画面坐标）：它在放大前后的相对位置保持不变。
 #[derive(Default)]
@@ -136,7 +136,7 @@ pub fn draw_label(
                 plot(x, y, (28, 28, 32), cover * 0.85);
                 let text = m.at(&m.fill, (px - l - r) / k, (py - t) / k);
                 if text > 0.0 {
-                    plot(x, y, EDGE, text);
+                    plot(x, y, (255, 255, 255), text);
                 }
             }
         }
@@ -148,32 +148,32 @@ impl Shape {
         (self.to.0 - self.from.0).hypot(self.to.1 - self.from.1)
     }
 
-    /// 七边形轮廓：尾部 → 箭头根部 → 尖端 → 返回
+    /// 后掠式箭头：尖细的尾部逐渐加粗，两翼向后收
     fn polygon(&self, width: f32) -> Option<[(f32, f32); 7]> {
         let len = self.len();
         if len < 1.0 {
             return None;
         }
         let (ux, uy) = ((self.to.0 - self.from.0) / len, (self.to.1 - self.from.1) / len);
-        let head = (width * 4.0).min(len * 0.7);
-        let (wing, half) = (head * 0.55, (width / 2.0).min(head * 0.3));
+        let head = (width * 4.5).min(len * 0.7);
+        let (wing, half) = (head * 0.55, (width * 0.75).min(head * 0.25));
         // (沿箭头方向的距离, 垂直方向偏移)
         let at = |d: f32, n: f32| (self.from.0 + ux * d - uy * n, self.from.1 + uy * d + ux * n);
-        let neck = len - head;
+        let (back, neck) = (len - head, len - head * 0.7);
         Some([
-            at(0.0, half * 0.5),
+            at(0.0, half * 0.15),
             at(neck, half),
-            at(neck, wing),
+            at(back, wing),
             at(len, 0.0),
-            at(neck, -wing),
+            at(back, -wing),
             at(neck, -half),
-            at(0.0, -half * 0.5),
+            at(0.0, -half * 0.15),
         ])
     }
 
-    /// 抗锯齿光栅化（带白色描边）。`width` 为线宽，`k` 为文字缩放；`plot` 按从底到顶的顺序调用。
+    /// 抗锯齿光栅化（带黑色细描边）。`width` 为线宽，`k` 为文字缩放；`plot` 按从底到顶的顺序调用。
     pub fn rasterize(&self, width: f32, k: f32, (w, h): (i32, i32), mut plot: impl FnMut(i32, i32, (u8, u8, u8), f32)) {
-        let edge = (width * 0.3).max(1.0);
+        let edge = (width * 0.15).max(1.0);
         let (a, b) = (self.from, self.to);
         let poly = match self.tool {
             Tool::Arrow => match self.polygon(width) {

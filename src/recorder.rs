@@ -163,8 +163,10 @@ pub struct Shared {
     pub audio_active: AtomicBool,
     /// 同上，麦克风
     pub mic_active: AtomicBool,
-    /// Ctrl+2：鼠标处放大
-    pub zoom: AtomicBool,
+    /// 放大方式：0 不放大，ZOOM_FOLLOW 跟随鼠标，ZOOM_CORNER 固定左上角
+    pub zoom: AtomicU8,
+    /// 区域录制中选框相对起始位置的位移（拖动工具条时更新）
+    pub offset: Mutex<(i32, i32)>,
     /// 正在标注（此时放大画面停止跟随，点击不产生涟漪）
     pub drawing: AtomicBool,
     /// 按键提示条内容（None = 不显示）
@@ -183,7 +185,8 @@ impl Shared {
             error: Mutex::new(None),
             audio_active: AtomicBool::new(false),
             mic_active: AtomicBool::new(false),
-            zoom: AtomicBool::new(false),
+            zoom: AtomicU8::new(0),
+            offset: Mutex::new((0, 0)),
             drawing: AtomicBool::new(false),
             keys: Mutex::new(None),
             view: Mutex::new(None),
@@ -246,6 +249,9 @@ impl GraphicsCaptureApiHandler for Handler {
         let (fw, fh) = (frame.width(), frame.height());
         let mut fb = match self.shared.cfg.source {
             Source::Region { crop: (l, t, r, b), .. } => {
+                let (dx, dy) = *lock(&self.shared.offset);
+                let (l, t) = (l.saturating_add_signed(dx), t.saturating_add_signed(dy));
+                let (r, b) = (r.saturating_add_signed(dx), b.saturating_add_signed(dy));
                 let (l, t) = (l.min(fw.saturating_sub(1)), t.min(fh.saturating_sub(1)));
                 let (r, b) = (r.min(fw).max(l + 1), b.min(fh).max(t + 1));
                 frame.buffer_crop(l, t, r, b)?
@@ -330,6 +336,8 @@ pub fn finish(control: Control, shared: &Arc<Shared>) -> Result<PathBuf, String>
 
 /// 箭头杆的粗细（逻辑像素）
 pub const ARROW_W: f32 = 6.0;
+pub const ZOOM_FOLLOW: u8 = 1;
+pub const ZOOM_CORNER: u8 = 2;
 /// 按键提示条距画面底边（逻辑像素）
 pub const KEYS_MARGIN: f32 = 32.0;
 
@@ -420,7 +428,10 @@ fn run_pacer(shared: Arc<Shared>, enc: VideoEncoder) -> Result<(), String> {
         }
 
         let origin = match cfg.source {
-            Source::Region { origin, .. } => Some(origin),
+            Source::Region { origin, .. } => {
+                let (dx, dy) = *lock(&shared.offset);
+                Some((origin.0 + dx, origin.1 + dy))
+            }
             Source::Window { hwnd } => window_origin(hwnd),
         };
         let mut p = POINT::default();
@@ -455,7 +466,10 @@ fn run_pacer(shared: Arc<Shared>, enc: VideoEncoder) -> Result<(), String> {
                 (lx >= 0 && ly >= 0 && (lx as usize) < sw && (ly as usize) < sh).then_some((lx as f32, ly as f32))
             });
             let on = shared.zoom.load(Ordering::Relaxed);
-            zoom.step(on, drawing, local, (sw as f32, sh as f32), frame_dur.as_secs_f32());
+            // 左上角方式：锚点固定在 (0, 0)，画面向右下方放大，标注时也不需要冻结
+            let corner = on == ZOOM_CORNER;
+            let target = if corner { Some((0.0, 0.0)) } else { local };
+            zoom.step(on != 0, drawing && !corner, target, (sw as f32, sh as f32), frame_dur.as_secs_f32());
             view = zoom.view(sw as f32, sh as f32);
             if zoom.active() {
                 annotate::blit_zoomed(&lat.data, (sw, sh), view, &mut out, (ow, oh), (dx0, dy0, dw, dh));
